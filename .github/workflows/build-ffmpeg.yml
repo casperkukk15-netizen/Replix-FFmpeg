@@ -1,0 +1,161 @@
+name: Replix FFmpeg Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            make
+            diffutils
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-ffnvcodec-headers
+            mingw-w64-ucrt-x86_64-amf-headers
+            mingw-w64-ucrt-x86_64-libvpl
+            mingw-w64-ucrt-x86_64-libx264
+            mingw-w64-ucrt-x86_64-x265
+            mingw-w64-ucrt-x86_64-libass
+            mingw-w64-ucrt-x86_64-freetype
+            mingw-w64-ucrt-x86_64-harfbuzz
+            mingw-w64-ucrt-x86_64-fribidi
+            mingw-w64-ucrt-x86_64-fontconfig
+            mingw-w64-ucrt-x86_64-aom
+            mingw-w64-ucrt-x86_64-libvpx
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-lame
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-libvorbis
+            mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-rubberband
+
+      - name: Download FFmpeg source
+        run: |
+          set -euxo pipefail
+          git clone https://github.com/FFmpeg/FFmpeg.git ffmpeg
+          cd ffmpeg
+          git checkout 979c397ce79b02448f1b6976cf981f6e70fa96d0
+
+      - name: Configure Replix FFmpeg
+        run: |
+          set -euxo pipefail
+          cd ffmpeg
+
+          ./configure \
+            --prefix="$PWD/install" \
+            --arch=x86_64 \
+            --target-os=mingw32 \
+            --enable-gpl \
+            --enable-version3 \
+            --enable-static \
+            --disable-shared \
+            --disable-autodetect \
+            --disable-debug \
+            --disable-doc \
+            --disable-ffplay \
+            --enable-ffnvcodec \
+            --enable-nvenc \
+            --enable-nvdec \
+            --enable-cuvid \
+            --enable-amf \
+            --enable-libvpl \
+            --enable-dxva2 \
+            --enable-d3d11va \
+            --enable-d3d12va \
+            --enable-mediafoundation \
+            --enable-libx264 \
+            --enable-libx265 \
+            --enable-libass \
+            --enable-libfreetype \
+            --enable-libharfbuzz \
+            --enable-libfribidi \
+            --enable-fontconfig \
+            --enable-libaom \
+            --enable-libvpx \
+            --enable-libwebp \
+            --enable-libmp3lame \
+            --enable-libopus \
+            --enable-libvorbis \
+            --enable-librubberband \
+            --enable-zlib \
+            --extra-version=Replix-V1
+
+      - name: Compile FFmpeg
+        run: |
+          set -euxo pipefail
+          cd ffmpeg
+          make -j"$(nproc)"
+
+      - name: Verify encoders and filters
+        run: |
+          set -euxo pipefail
+          cd ffmpeg
+
+          ./ffmpeg.exe -version
+          ./ffmpeg.exe -buildconf
+          ./ffmpeg.exe -encoders > encoders.txt
+          ./ffmpeg.exe -filters > filters.txt
+
+          for encoder in libx264 libx265 h264_nvenc h264_amf h264_qsv; do
+            grep -w "$encoder" encoders.txt
+          done
+
+          for filter in drawtext subtitles xfade atempo scale; do
+            grep -w "$filter" filters.txt
+          done
+
+      - name: Test CPU encoding
+        run: |
+          set -euxo pipefail
+          cd ffmpeg
+
+          ./ffmpeg.exe -y \
+            -f lavfi -i testsrc2=size=1920x1080:rate=120 \
+            -t 2 -c:v libx264 -preset ultrafast \
+            test.mp4
+
+          ./ffprobe.exe -v error \
+            -show_streams test.mp4
+
+      - name: Collect build diagnostics
+        if: always()
+        run: |
+          mkdir -p diagnostics
+          pacman -Q > diagnostics/packages.txt
+          gcc --version > diagnostics/compiler.txt
+
+          if [ -d ffmpeg ]; then
+            git -C ffmpeg rev-parse HEAD > diagnostics/revision.txt
+          fi
+
+          for file in ffbuild/config.log config.h config_components.h ffbuild/config.mak encoders.txt filters.txt; do
+            if [ -f "ffmpeg/$file" ]; then
+              cp "ffmpeg/$file" diagnostics/
+            fi
+          done
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Build-Diagnostics
+          path: diagnostics/
+          retention-days: 7
