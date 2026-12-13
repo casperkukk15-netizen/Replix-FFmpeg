@@ -135,6 +135,37 @@ jobs:
           ./ffprobe.exe -v error \
             -show_streams test.mp4
 
+      - name: Inspect FFmpeg DLL dependencies
+        run: |
+          set -euxo pipefail
+          mkdir -p diagnostics
+
+          objdump -p ffmpeg/ffmpeg.exe \
+            > diagnostics/ffmpeg-dependencies.txt
+
+          objdump -p ffmpeg/ffprobe.exe \
+            > diagnostics/ffprobe-dependencies.txt
+
+          if command -v ldd >/dev/null 2>&1; then
+            ldd ffmpeg/ffmpeg.exe \
+              > diagnostics/ffmpeg-runtime.txt 2>&1 || true
+
+            ldd ffmpeg/ffprobe.exe \
+              > diagnostics/ffprobe-runtime.txt 2>&1 || true
+          else
+            echo "ldd unavailable" > diagnostics/ffmpeg-runtime.txt
+            echo "ldd unavailable" > diagnostics/ffprobe-runtime.txt
+          fi
+
+          ls -lh ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
+            > diagnostics/binary-sizes.txt
+
+          wc -c ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
+            > diagnostics/binary-sizes-bytes.txt
+
+          sha256sum ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
+            > diagnostics/binary-sha256.txt
+
       - name: Collect build diagnostics
         if: always()
         run: |
