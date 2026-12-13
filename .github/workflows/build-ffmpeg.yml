@@ -1,4 +1,3 @@
-
 name: Replix FFmpeg Windows x64
 
 on:
@@ -17,6 +16,9 @@ jobs:
         shell: msys2 {0}
 
     steps:
+      - name: Checkout Replix FFmpeg repository
+        uses: actions/checkout@v4
+
       - name: Setup MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
         with:
@@ -28,6 +30,7 @@ jobs:
             diffutils
             curl
             zip
+            pacman-contrib
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-nasm
             mingw-w64-ucrt-x86_64-pkgconf
@@ -166,6 +169,14 @@ jobs:
           cp ffmpeg/COPYING* output/runtime/licenses/
           cp ffmpeg/LICENSE.md output/runtime/licenses/
 
+      - name: Preserve compiled binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Runtime-Preliminary
+          path: output/runtime/
+          retention-days: 30
+          compression-level: 0
+
       - name: Collect build information
         run: |
           set -euxo pipefail
@@ -199,14 +210,6 @@ jobs:
           ls -lh output/runtime/ \
             > output/diagnostics/binary-sizes.txt
 
-      - name: Preserve compiled binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: Replix-FFmpeg-Runtime-Preliminary
-          path: output/runtime/
-          retention-days: 30
-          compression-level: 0
-
       - name: Collect FFmpeg corresponding source
         run: |
           set -euxo pipefail
@@ -231,7 +234,7 @@ jobs:
 
       - name: Collect dependency sources and licenses
         run: |
-          set -uo pipefail
+          set -euo pipefail
 
           mkdir -p output/sources/dependencies
           mkdir -p output/sources/licenses
@@ -259,10 +262,8 @@ jobs:
 
           # Include installed transitive dependencies.
           while IFS= read -r pkg; do
-            if command -v pactree >/dev/null 2>&1; then
-              pactree -ul "$pkg" \
-                >> output/diagnostics/source-packages-expanded.txt
-            fi
+            pactree -ul "$pkg" \
+              >> output/diagnostics/source-packages-expanded.txt
           done < output/diagnostics/source-packages.txt
 
           if [[ -f output/diagnostics/source-packages-expanded.txt ]]; then
@@ -284,7 +285,10 @@ jobs:
 
             while IFS= read -r license; do
               if [[ -f "$license" ]]; then
-                cp "$license" "output/sources/licenses/$pkg/"
+                relative="${license#/ucrt64/share/licenses/}"
+                target="output/sources/licenses/$pkg/$relative"
+                mkdir -p "$(dirname "$target")"
+                cp "$license" "$target"
               fi
             done < <(
               pacman -Qlq "$pkg" |
@@ -294,10 +298,19 @@ jobs:
             base="mingw-w64-$short"
 
             case "$short" in
-              gcc-libs) base="mingw-w64-gcc" ;;
+              gcc-libs|libgcc|libstdc++) base="mingw-w64-gcc" ;;
+              libwinpthread) base="mingw-w64-winpthreads" ;;
               crt|headers|winpthreads) base="mingw-w64-$short" ;;
               gettext-runtime) base="mingw-w64-gettext" ;;
             esac
+
+            metadata="/var/lib/pacman/local/$pkg-$(pacman -Q "$pkg" | awk '{print $2}')/desc"
+            if [[ -f "$metadata" ]]; then
+              actual_base="$(awk '$0 == "%BASE%" {getline; print; exit}' "$metadata")"
+              if [[ -n "$actual_base" ]]; then
+                base="$actual_base"
+              fi
+            fi
 
             found=0
 
@@ -374,7 +387,7 @@ jobs:
             Replix-FFmpeg-Diagnostics.zip \
             > SHA256SUMS.txt
 
-      - name: Upload Windows runtime
+      - name: Upload Windows runtime (not for release until source review)
         uses: actions/upload-artifact@v4
         with:
           name: Replix-FFmpeg-Windows-x64
@@ -382,7 +395,7 @@ jobs:
           retention-days: 30
           compression-level: 0
 
-      - name: Upload corresponding source package
+      - name: Upload collected source package
         uses: actions/upload-artifact@v4
         with:
           name: Replix-FFmpeg-Sources
@@ -404,6 +417,7 @@ jobs:
         if: always()
         run: |
           if [[ -s output/diagnostics/missing-sources.txt ]]; then
-            echo "::warning::Some dependency source archives require manual collection."
+            echo "::error::Some dependency source archives require manual collection."
             cat output/diagnostics/missing-sources.txt
+            exit 1
           fi
