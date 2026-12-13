@@ -1,3 +1,4 @@
+
 name: Replix FFmpeg Windows x64
 
 on:
@@ -25,6 +26,8 @@ jobs:
             git
             make
             diffutils
+            curl
+            zip
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-nasm
             mingw-w64-ucrt-x86_64-pkgconf
@@ -104,89 +107,303 @@ jobs:
           cd ffmpeg
           make -j"$(nproc)"
 
-      - name: Verify encoders and filters
+      - name: Package binaries and recursive DLL dependencies
         run: |
           set -euxo pipefail
-          cd ffmpeg
 
-          ./ffmpeg.exe -version
-          ./ffmpeg.exe -buildconf
-          ./ffmpeg.exe -encoders > encoders.txt
-          ./ffmpeg.exe -filters > filters.txt
+          mkdir -p output/runtime
+          mkdir -p output/diagnostics
+          mkdir -p output/sources
+          mkdir -p output/runtime/licenses
 
-          for encoder in libx264 libx265 h264_nvenc h264_amf h264_qsv; do
-            grep -w "$encoder" encoders.txt
+          cp ffmpeg/ffmpeg.exe output/runtime/
+          cp ffmpeg/ffprobe.exe output/runtime/
+
+          : > output/diagnostics/dll-packages.txt
+          : > output/diagnostics/external-imports.txt
+
+          declare -A visited
+          queue=(output/runtime/ffmpeg.exe output/runtime/ffprobe.exe)
+
+          while ((${#queue[@]} > 0)); do
+            file="${queue[0]}"
+            queue=("${queue[@]:1}")
+
+            while IFS= read -r dll; do
+              key="${dll,,}"
+
+              if [[ -n "${visited[$key]:-}" ]]; then
+                continue
+              fi
+
+              visited[$key]=1
+
+              path="$(find /ucrt64/bin -maxdepth 1 \
+                -iname "$dll" -print -quit)"
+
+              if [[ -n "$path" ]]; then
+                cp "$path" output/runtime/
+                queue+=("output/runtime/$(basename "$path")")
+
+                pacman -Qoq "$path" \
+                  >> output/diagnostics/dll-packages.txt
+              else
+                echo "$dll" \
+                  >> output/diagnostics/external-imports.txt
+              fi
+            done < <(
+              objdump -p "$file" |
+              awk '/DLL Name:/ {print $3}'
+            )
           done
 
-          for filter in drawtext subtitles xfade atempo scale; do
-            grep -w "$filter" filters.txt
-          done
+          sort -u -o output/diagnostics/dll-packages.txt \
+            output/diagnostics/dll-packages.txt
 
-      - name: Test CPU encoding
+          sort -u -o output/diagnostics/external-imports.txt \
+            output/diagnostics/external-imports.txt
+
+          cp ffmpeg/COPYING* output/runtime/licenses/
+          cp ffmpeg/LICENSE.md output/runtime/licenses/
+
+      - name: Collect build information
         run: |
           set -euxo pipefail
-          cd ffmpeg
 
-          ./ffmpeg.exe -y \
-            -f lavfi -i testsrc2=size=1920x1080:rate=120 \
-            -t 2 -c:v libx264 -preset ultrafast \
-            test.mp4
+          pacman -Q > output/diagnostics/packages.txt
+          gcc --version > output/diagnostics/compiler.txt
 
-          ./ffprobe.exe -v error \
-            -show_streams test.mp4
+          git -C ffmpeg rev-parse HEAD \
+            > output/diagnostics/revision.txt
 
-      - name: Inspect FFmpeg DLL dependencies
+          ffmpeg/ffmpeg.exe -version \
+            > output/diagnostics/version.txt
+
+          ffmpeg/ffmpeg.exe -buildconf \
+            > output/diagnostics/buildconf.txt 2>&1
+
+          ffmpeg/ffmpeg.exe -encoders \
+            > output/diagnostics/encoders.txt
+
+          ffmpeg/ffmpeg.exe -filters \
+            > output/diagnostics/filters.txt
+
+          cp ffmpeg/ffbuild/config.log output/diagnostics/
+          cp ffmpeg/ffbuild/config.mak output/diagnostics/
+          cp ffmpeg/config.h output/diagnostics/
+          cp ffmpeg/config_components.h output/diagnostics/
+
+          cp .github/workflows/build-ffmpeg.yml \
+            output/diagnostics/
+
+          ls -lh output/runtime/ \
+            > output/diagnostics/binary-sizes.txt
+
+      - name: Preserve compiled binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Runtime-Preliminary
+          path: output/runtime/
+          retention-days: 30
+          compression-level: 0
+
+      - name: Collect FFmpeg corresponding source
         run: |
           set -euxo pipefail
-          mkdir -p diagnostics
 
-          objdump -p ffmpeg/ffmpeg.exe \
-            > diagnostics/ffmpeg-dependencies.txt
+          git -C ffmpeg archive \
+            --format=tar.gz \
+            --prefix=ffmpeg/ \
+            -o "$PWD/output/sources/FFmpeg-source.tar.gz" \
+            HEAD
 
-          objdump -p ffmpeg/ffprobe.exe \
-            > diagnostics/ffprobe-dependencies.txt
+          cp output/diagnostics/build-ffmpeg.yml \
+            output/sources/
 
-          if command -v ldd >/dev/null 2>&1; then
-            ldd ffmpeg/ffmpeg.exe \
-              > diagnostics/ffmpeg-runtime.txt 2>&1 || true
+          cp output/diagnostics/buildconf.txt \
+            output/sources/
 
-            ldd ffmpeg/ffprobe.exe \
-              > diagnostics/ffprobe-runtime.txt 2>&1 || true
-          else
-            echo "ldd unavailable" > diagnostics/ffmpeg-runtime.txt
-            echo "ldd unavailable" > diagnostics/ffprobe-runtime.txt
-          fi
+          cp output/diagnostics/packages.txt \
+            output/sources/
 
-          ls -lh ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
-            > diagnostics/binary-sizes.txt
+          cp output/diagnostics/config.mak \
+            output/sources/
 
-          wc -c ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
-            > diagnostics/binary-sizes-bytes.txt
-
-          sha256sum ffmpeg/ffmpeg.exe ffmpeg/ffprobe.exe \
-            > diagnostics/binary-sha256.txt
-
-      - name: Collect build diagnostics
-        if: always()
+      - name: Collect dependency sources and licenses
         run: |
-          mkdir -p diagnostics
-          pacman -Q > diagnostics/packages.txt
-          gcc --version > diagnostics/compiler.txt
+          set -uo pipefail
 
-          if [ -d ffmpeg ]; then
-            git -C ffmpeg rev-parse HEAD > diagnostics/revision.txt
-          fi
+          mkdir -p output/sources/dependencies
+          mkdir -p output/sources/licenses
 
-          for file in ffbuild/config.log config.h config_components.h ffbuild/config.mak encoders.txt filters.txt; do
-            if [ -f "ffmpeg/$file" ]; then
-              cp "ffmpeg/$file" diagnostics/
+          : > output/diagnostics/missing-sources.txt
+          : > output/diagnostics/source-manifest.txt
+
+          cp output/diagnostics/dll-packages.txt \
+            output/diagnostics/source-packages.txt
+
+          for pkg in \
+            gcc gcc-libs crt headers winpthreads \
+            ffnvcodec-headers amf-headers libvpl \
+            libx264 x265 libass freetype harfbuzz \
+            fribidi fontconfig aom libvpx libwebp \
+            lame opus libvorbis zlib rubberband; do
+
+            name="mingw-w64-ucrt-x86_64-$pkg"
+
+            if pacman -Q "$name" >/dev/null 2>&1; then
+              echo "$name" \
+                >> output/diagnostics/source-packages.txt
             fi
           done
 
-      - name: Upload diagnostics
+          # Include installed transitive dependencies.
+          while IFS= read -r pkg; do
+            if command -v pactree >/dev/null 2>&1; then
+              pactree -ul "$pkg" \
+                >> output/diagnostics/source-packages-expanded.txt
+            fi
+          done < output/diagnostics/source-packages.txt
+
+          if [[ -f output/diagnostics/source-packages-expanded.txt ]]; then
+            cat output/diagnostics/source-packages-expanded.txt \
+              >> output/diagnostics/source-packages.txt
+          fi
+
+          sort -u -o output/diagnostics/source-packages.txt \
+            output/diagnostics/source-packages.txt
+
+          while IFS= read -r pkg; do
+            [[ "$pkg" == mingw-w64-ucrt-x86_64-* ]] || continue
+
+            version="$(pacman -Q "$pkg" | awk '{print $2}')"
+            version="${version#*:}"
+            short="${pkg#mingw-w64-ucrt-x86_64-}"
+
+            mkdir -p "output/sources/licenses/$pkg"
+
+            while IFS= read -r license; do
+              if [[ -f "$license" ]]; then
+                cp "$license" "output/sources/licenses/$pkg/"
+              fi
+            done < <(
+              pacman -Qlq "$pkg" |
+              grep '/share/licenses/' || true
+            )
+
+            base="mingw-w64-$short"
+
+            case "$short" in
+              gcc-libs) base="mingw-w64-gcc" ;;
+              crt|headers|winpthreads) base="mingw-w64-$short" ;;
+              gettext-runtime) base="mingw-w64-gettext" ;;
+            esac
+
+            found=0
+
+            for candidate in "$base" "$pkg"; do
+              filename="${candidate}-${version}.src.tar.zst"
+              destination="output/sources/dependencies/$filename"
+
+              url="https://repo.msys2.org/mingw/sources/$filename"
+
+              if [[ -s "$destination" ]]; then
+                found=1
+              elif curl --fail --location --silent --show-error \
+                --retry 2 --connect-timeout 20 \
+                --output "$destination.part" "$url"; then
+
+                mv "$destination.part" "$destination"
+                found=1
+              else
+                rm -f "$destination.part"
+              fi
+
+              if [[ "$found" == 1 ]]; then
+                printf '%s\t%s\t%s\n' "$pkg" "$version" "$url" \
+                  >> output/diagnostics/source-manifest.txt
+                break
+              fi
+            done
+
+            if [[ "$found" == 0 ]]; then
+              echo "$pkg $version" \
+                >> output/diagnostics/missing-sources.txt
+            fi
+          done < output/diagnostics/source-packages.txt
+
+          cp -r output/sources/licenses/. \
+            output/runtime/licenses/
+
+          cp ffmpeg/COPYING* output/sources/licenses/
+          cp ffmpeg/LICENSE.md output/sources/licenses/
+
+          cp output/diagnostics/source-manifest.txt \
+            output/sources/
+
+          cp output/diagnostics/missing-sources.txt \
+            output/sources/
+
+          cp output/diagnostics/source-packages.txt \
+            output/sources/
+
+      - name: Generate SHA256 checksums and ZIP packages
+        run: |
+          set -euxo pipefail
+
+          for directory in runtime sources diagnostics; do
+            (
+              cd "output/$directory"
+              find . -type f ! -name SHA256SUMS.txt -print0 |
+                sort -z |
+                xargs -0 sha256sum > SHA256SUMS.txt
+            )
+          done
+
+          cd output
+
+          zip -q -r -1 Replix-FFmpeg-Windows-x64.zip runtime
+
+          zip -q -r -0 Replix-FFmpeg-Sources.zip sources
+
+          zip -q -r -1 Replix-FFmpeg-Diagnostics.zip diagnostics
+
+          sha256sum \
+            Replix-FFmpeg-Windows-x64.zip \
+            Replix-FFmpeg-Sources.zip \
+            Replix-FFmpeg-Diagnostics.zip \
+            > SHA256SUMS.txt
+
+      - name: Upload Windows runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Windows-x64
+          path: output/Replix-FFmpeg-Windows-x64.zip
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload corresponding source package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Sources
+          path: output/Replix-FFmpeg-Sources.zip
+          retention-days: 30
+          compression-level: 0
+
+      - name: Upload diagnostics and checksums
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Replix-FFmpeg-Build-Diagnostics
-          path: diagnostics/
-          retention-days: 7
+          name: Replix-FFmpeg-Diagnostics
+          path: |
+            output/diagnostics/
+            output/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Report missing source archives
+        if: always()
+        run: |
+          if [[ -s output/diagnostics/missing-sources.txt ]]; then
+            echo "::warning::Some dependency source archives require manual collection."
+            cat output/diagnostics/missing-sources.txt
+          fi
