@@ -169,13 +169,53 @@ jobs:
           cp ffmpeg/COPYING* output/runtime/licenses/
           cp ffmpeg/LICENSE.md output/runtime/licenses/
 
-      - name: Preserve compiled binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: Replix-FFmpeg-Runtime-Preliminary
-          path: output/runtime/
-          retention-days: 30
-          compression-level: 0
+      - name: Package portable font configuration
+        run: |
+          set -euxo pipefail
+          mkdir -p output/runtime/fonts
+          cat > output/runtime/fonts/fonts.conf <<'EOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <dir>WINDOWSFONTDIR</dir>
+            <cachedir prefix="xdg">fontconfig</cachedir>
+          </fontconfig>
+          EOF
+          cat > output/runtime/FONTCONFIG-README.txt <<'EOF'
+          Set FONTCONFIG_FILE to the absolute path of fonts/fonts.conf
+          and FONTCONFIG_PATH to the absolute path of fonts before launching FFmpeg.
+          The application must supply these variables to its FFmpeg child processes.
+          EOF
+
+      - name: Test packaged runtime without MSYS2 PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtime = (Resolve-Path output/runtime).Path
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:FONTCONFIG_FILE = Join-Path $runtime 'fonts/fonts.conf'
+          $env:FONTCONFIG_PATH = Join-Path $runtime 'fonts'
+          $ff = Join-Path $runtime 'ffmpeg.exe'
+          $probe = Join-Path $runtime 'ffprobe.exe'
+          function Run-FF([string[]]$Arguments) {
+            & $ff @Arguments
+            if ($LASTEXITCODE -ne 0) { throw "FFmpeg failed: $LASTEXITCODE" }
+          }
+          Push-Location $env:RUNNER_TEMP
+          try {
+            Run-FF @('-version')
+            $encoders = & $ff -hide_banner -encoders
+            if ($LASTEXITCODE -ne 0) { throw 'Encoder listing failed' }
+            foreach ($encoder in @('libx264','libx265','h264_nvenc','h264_amf','h264_qsv')) {
+              if (-not ($encoders -match "\b$encoder\b")) { throw "Missing $encoder" }
+            }
+            Set-Content -Encoding ascii test.srt "1`n00:00:00,000 --> 00:00:01,900`nReplix subtitle test`n"
+            Run-FF @('-v','error','-y','-f','lavfi','-i','testsrc2=size=1920x1080:rate=120','-f','lavfi','-i','sine=frequency=1000:sample_rate=48000','-t','2','-vf','drawtext=text=Replix:fontsize=48,subtitles=test.srt','-af','atempo=1.2,volume=0.5','-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','replix-test.mp4')
+            $frames = & $probe -v error -select_streams v:0 -show_entries stream=nb_frames -of default=nw=1:nk=1 replix-test.mp4
+            if ($LASTEXITCODE -ne 0 -or $frames -ne '240') { throw "Unexpected frame count: $frames" }
+            Run-FF @('-v','error','-y','-f','lavfi','-i','color=red:s=640x360:r=60:d=2','-f','lavfi','-i','color=blue:s=640x360:r=60:d=2','-filter_complex','[0:v][1:v]xfade=transition=fade:duration=1:offset=1,format=yuv420p','-c:v','libx264','-preset','ultrafast','replix-transition.mp4')
+            Run-FF @('-v','error','-i','replix-transition.mp4','-f','null','-')
+          } finally { Pop-Location }
 
       - name: Collect build information
         run: |
@@ -262,7 +302,7 @@ jobs:
 
           # Include installed transitive dependencies.
           while IFS= read -r pkg; do
-            pactree -ul "$pkg" \
+            pactree -ul "$pkg" | sed -E 's/[<>=].*$//' \
               >> output/diagnostics/source-packages-expanded.txt
           done < output/diagnostics/source-packages.txt
 
@@ -271,6 +311,7 @@ jobs:
               >> output/diagnostics/source-packages.txt
           fi
 
+          sed -i -E 's/[<>=].*$//; s/-omp$/-libgomp/' output/diagnostics/source-packages.txt
           sort -u -o output/diagnostics/source-packages.txt \
             output/diagnostics/source-packages.txt
 
@@ -298,7 +339,7 @@ jobs:
             base="mingw-w64-$short"
 
             case "$short" in
-              gcc-libs|libgcc|libstdc++) base="mingw-w64-gcc" ;;
+              gcc-libs|libgcc|libstdc++|libgomp|libquadmath|cc-libs) base="mingw-w64-gcc" ;;
               libwinpthread) base="mingw-w64-winpthreads" ;;
               crt|headers|winpthreads) base="mingw-w64-$short" ;;
               gettext-runtime) base="mingw-w64-gettext" ;;
@@ -314,7 +355,7 @@ jobs:
 
             found=0
 
-            for candidate in "$base" "$pkg"; do
+            for candidate in "$base" "mingw-w64-$short" "$pkg"; do
               filename="${candidate}-${version}.src.tar.zst"
               destination="output/sources/dependencies/$filename"
 
@@ -387,14 +428,6 @@ jobs:
             Replix-FFmpeg-Diagnostics.zip \
             > SHA256SUMS.txt
 
-      - name: Upload Windows runtime (not for release until source review)
-        uses: actions/upload-artifact@v4
-        with:
-          name: Replix-FFmpeg-Windows-x64
-          path: output/Replix-FFmpeg-Windows-x64.zip
-          retention-days: 30
-          compression-level: 0
-
       - name: Upload collected source package
         uses: actions/upload-artifact@v4
         with:
@@ -421,3 +454,12 @@ jobs:
             cat output/diagnostics/missing-sources.txt
             exit 1
           fi
+
+      - name: Upload Windows runtime (not for release until source review)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Replix-FFmpeg-Windows-x64
+          path: output/Replix-FFmpeg-Windows-x64.zip
+          retention-days: 30
+          compression-level: 0
+
